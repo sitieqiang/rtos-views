@@ -33,6 +33,16 @@
             "group": "build"
         },
         {
+            "type": "npm",
+            "script": "compile:debug",
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "group": "build"
+            },
+            "group": "build"
+        },
+        {
             "label": "tasks: watch-tests",
             "dependsOn": [
                 "npm: watch",

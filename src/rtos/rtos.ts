@@ -11,6 +11,7 @@ import { RTOSChibiOS } from './rtos-chibios';
 import { RTOSZEPHYR } from './rtos-zephyr';
 import { RTOSThreadX } from './rtos-threadx';
 import { RTOSRTX5 } from './rtos-rtx5';
+import { RTOSLiteOS } from './rtos-liteos';
 
 import {
     IDebugTracker,
@@ -55,6 +56,8 @@ const RTOS_TYPES = {
     ThreadX: RTOSThreadX,
     // eslint-disable-next-line @typescript-eslint/naming-convention
     RTX5: RTOSRTX5,
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    LiteOS: RTOSLiteOS,
 };
 
 const defaultHtmlInfo: RTOSCommon.HtmlInfo = { html: '', css: '' };
@@ -64,27 +67,98 @@ export class RTOSSession {
     public htmlContent: RTOSCommon.HtmlInfo = defaultHtmlInfo;
     public rtos: RTOSCommon.RTOSBase | undefined; // The final RTOS
     private allRTOSes: RTOSCommon.RTOSBase[] = [];
+    private detectedCandidates: RTOSCommon.RTOSBase[] = []; // all RTOSes that passed tryDetect
     public triedAndFailed = false;
+    private _pendingRefresh: Promise<void> | undefined; // guard against concurrent onStopped calls
+    private _launchRtosType: (new (session: vscode.DebugSession) => RTOSCommon.RTOSBase) | undefined;
 
     constructor(public session: vscode.DebugSession) {
         this.lastFrameId = undefined;
-        for (const rtosType of Object.values(RTOS_TYPES)) {
-            this.allRTOSes.push(new rtosType(session));
+        const config = vscode.workspace.getConfiguration('mcu-debug.rtos-views', null);
+        const excludeRTOSes: string[] = config.get('excludeRTOSes', []);
+        console.log('[rtos-views] excludeRTOSes config =', JSON.stringify(excludeRTOSes));
+
+        // Check if launch.json specifies a RTOS via cortex-debug's "rtos" field
+        const launchRtos = session.configuration ? (session.configuration as any).rtos as string | undefined : undefined;
+        if (launchRtos) {
+            const matchedEntry = Object.entries(RTOS_TYPES).find(([name]) =>
+                launchRtos.toLowerCase().includes(name.toLowerCase())
+            );
+            if (matchedEntry) {
+                this._launchRtosType = matchedEntry[1];
+                console.log('[rtos-views] Using launch.json rtos setting (matched):', launchRtos);
+            } else {
+                console.log('[rtos-views] launch.json rtos="' + launchRtos + '" not recognized, falling back to detection');
+            }
         }
+
+        // Build allRTOSes for fallback detection
+        for (const [name, rtosType] of Object.entries(RTOS_TYPES)) {
+            if (!excludeRTOSes.includes(name)) {
+                this.allRTOSes.push(new rtosType(session));
+            } else {
+                console.log('[rtos-views] Excluding RTOS:', name);
+            }
+        }
+        console.log('[rtos-views] Active RTOSes for detection:', this.allRTOSes.map((r) => r.name).join(', '));
     }
 
     // This is the work horse. Do not call it if the panel is in disabled state.
     public async onStopped(frameId: number): Promise<void> {
+        // Guard: if a refresh chain is already running, return the same promise
+        if (this._pendingRefresh) {
+            return this._pendingRefresh;
+        }
+        this._pendingRefresh = this._runRefreshChain(frameId);
+        try {
+            return await this._pendingRefresh;
+        } finally {
+            this._pendingRefresh = undefined;
+        }
+    }
+
+    private async _runRefreshChain(frameId: number): Promise<void> {
         return new Promise<void>((resolve) => {
             this.lastFrameId = frameId;
+
+            const CANDIDATE_TIMEOUT_MS = 30000;
+
+            const tryNextCandidate = () => {
+                this.rtos = this.detectedCandidates.shift();
+                if (this.rtos) {
+                    console.log('[rtos-views] Trying next candidate RTOS:', this.rtos.name);
+                    doRefresh();
+                } else {
+                    this.triedAndFailed = true;
+                    resolve();
+                }
+            };
+
             const doRefresh = () => {
                 if (this.rtos) {
-                    this.htmlContent.html =
-                        '<p>RTOS Views: Failed to get RTOS information. Please report an issue if RTOS is actually running</p>\n';
-                    this.htmlContent.css = '';
-                    this.rtos.onStopped(frameId).then(() => {
+                    const candidateRefresh = this.rtos.onStopped(frameId);
+                    const timeout = new Promise<void>((_, reject) => {
+                        setTimeout(() => reject(new Error('timeout')), CANDIDATE_TIMEOUT_MS);
+                    });
+                    Promise.race([candidateRefresh, timeout]).then(() => {
                         this.htmlContent = this.rtos?.getHTML() || defaultHtmlInfo;
+                        // If the HTML has no actual data table and we have more candidates, try next.
+                        if (this.detectedCandidates.length > 0 && this.htmlContent.html) {
+                            const hasDataTable = this.htmlContent.html.includes('<table');
+                            if (!hasDataTable) {
+                                console.log('[rtos-views] RTOS', this.rtos?.name, 'has no data table, next candidate');
+                                tryNextCandidate();
+                                return;
+                            }
+                        }
                         resolve();
+                    }).catch((err) => {
+                        console.error('[rtos-views] RTOS', this.rtos?.name, 'onStopped failed/timeout:', err);
+                        if (this.detectedCandidates.length > 0) {
+                            tryNextCandidate();
+                        } else {
+                            resolve();
+                        }
                     });
                 } else {
                     this.triedAndFailed = true;
@@ -94,37 +168,49 @@ export class RTOSSession {
                 }
             };
 
-            if (this.rtos === undefined && this.allRTOSes.length > 0) {
-                // Let them all work in parallel. Since this will generate a ton of gdb traffic and traffic from other sources
-                // like variable, watch windows, things can fail. But our own backend queues things up so failures are unlikely
-                // With some other backend (if for instance we support cppdbg), not sure what happens. Worst case, try one OS
-                // at a time.
+            if (this.rtos === undefined && this._launchRtosType) {
+                // Launch.json specified an RTOS: detect just this one (initializes symbol helpers)
+                const launchRtos = new this._launchRtosType(this.session);
+                launchRtos.tryDetect(frameId).then(() => {
+                    if (launchRtos.status === 'initialized') {
+                        this.rtos = launchRtos;
+                        this.allRTOSes = [];
+                        console.log('[rtos-views] Launch RTOS detected:', launchRtos.name);
+                    } else {
+                        console.log('[rtos-views] Launch RTOS tryDetect failed, full detection');
+                    }
+                    doRefresh();
+                }).catch((e) => {
+                    console.error('[rtos-views] Launch RTOS tryDetect exception:', e);
+                    doRefresh();
+                });
+            } else if (this.rtos === undefined && this.allRTOSes.length > 0) {
+                // First time: detect all RTOSes in parallel
                 const promises = [];
                 for (const rtos of this.allRTOSes) {
-                    promises.push(rtos.tryDetect(frameId));
+                    promises.push(
+                        rtos.tryDetect(frameId).catch((e) => {
+                            rtos.status = 'failed';
+                            console.error(`RTOS ${rtos.name} tryDetect failed:`, e);
+                            return rtos;
+                        }),
+                    );
                 }
 
                 Promise.all(promises).then((results) => {
                     for (const rtos of results) {
-                        if (rtos.status === 'failed') {
-                            const ix = this.allRTOSes.findIndex((v) => v === rtos);
-                            this.allRTOSes.splice(ix, 1);
-                            if (this.allRTOSes.length === 0) {
-                                doRefresh();
-                                break;
-                            }
-                        } else if (rtos.status === 'initialized') {
-                            this.allRTOSes = [];
-                            this.rtos = rtos;
-                            doRefresh();
-                            break;
+                        if (rtos.status === 'initialized') {
+                            this.detectedCandidates.push(rtos);
                         }
                     }
-                    if (this.allRTOSes.length > 0) {
-                        // Some RTOSes have not finished detection
-                        this.htmlContent.html = '<p>RTOS Views: RTOS detection in progress...</p>\n';
-                        this.htmlContent.css = '';
-                        resolve();
+                    if (this.detectedCandidates.length > 0) {
+                        this.rtos = this.detectedCandidates.shift()!;
+                        console.log('[rtos-views] Selected RTOS candidate:', this.rtos.name,
+                            ', remaining candidates:', this.detectedCandidates.length);
+                        doRefresh();
+                    } else {
+                        this.allRTOSes = [];
+                        doRefresh();
                     }
                 });
             } else {
@@ -171,7 +257,10 @@ interface DebugEventHandler {
 }
 
 class MyDebugTracker {
-    constructor(public context: vscode.ExtensionContext, protected handler: DebugEventHandler) {
+    constructor(
+        public context: vscode.ExtensionContext,
+        protected handler: DebugEventHandler,
+    ) {
         context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(this.settingsChanged.bind(this)));
         this.updateTrackedDebuggersFromSettings(false);
         this.subscribeToTracker();
@@ -203,7 +292,7 @@ class MyDebugTracker {
                     const result = trackerApi.subscribe(arg);
                     if (typeof result === 'string') {
                         vscode.window.showErrorMessage(
-                            `Subscription failed with extension 'debug-tracker-vscode' : ${result}`
+                            `Subscription failed with extension 'debug-tracker-vscode' : ${result}`,
                         );
                         resolve(false);
                     } else {
@@ -231,7 +320,7 @@ class MyDebugTracker {
                     // TODO: add debugger to the subscription dynamically. For now, we just notify user
                     if (prompt) {
                         vscode.window.showInformationMessage(
-                            'Settings changed for tracked debuggers. You have to Reload this window for this to take effect'
+                            'Settings changed for tracked debuggers. You have to Reload this window for this to take effect',
                         );
                         prompt = false;
                     }
@@ -312,7 +401,7 @@ export class RTOSTracker implements DebugEventHandler {
             vscode.window.registerWebviewViewProvider(RTOSViewProvider.viewType, this.provider),
             vscode.workspace.onDidChangeConfiguration(this.settingsChanged.bind(this)),
             vscode.commands.registerCommand('mcu-debug.rtos-views.toggleRTOSPanel', this.toggleRTOSPanel.bind(this)),
-            vscode.commands.registerCommand('mcu-debug.rtos-views.refresh', this.update.bind(this))
+            vscode.commands.registerCommand('mcu-debug.rtos-views.refresh', this.update.bind(this)),
         );
     }
 
@@ -425,7 +514,7 @@ export class RTOSTracker implements DebugEventHandler {
             }
             try {
                 await this.update();
-            } catch { }
+            } catch {}
         }
     }
 
@@ -448,7 +537,7 @@ export class RTOSTracker implements DebugEventHandler {
                     this.busyHtml = undefined;
                     this.provider.updateHtml();
                     resolve();
-                }
+                },
             );
         });
     }
@@ -505,12 +594,15 @@ class RTOSViewProvider implements vscode.WebviewViewProvider {
     public static readonly viewType = 'rtos-views.rtos';
     private webviewView: vscode.WebviewView | undefined;
 
-    constructor(private readonly extensionUri: vscode.Uri, private parent: RTOSTracker) { }
+    constructor(
+        private readonly extensionUri: vscode.Uri,
+        private parent: RTOSTracker,
+    ) {}
 
     public resolveWebviewView(
         webviewView: vscode.WebviewView,
         _context: vscode.WebviewViewResolveContext,
-        _token: vscode.CancellationToken
+        _token: vscode.CancellationToken,
     ) {
         this.webviewView = webviewView;
         this.parent.visible = this.webviewView.visible;

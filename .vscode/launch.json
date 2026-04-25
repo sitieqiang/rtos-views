@@ -14,7 +14,23 @@
                 "${workspaceFolder}/dist/**/*.js"
             ],
             "request": "launch",
+            "preLaunchTask": "npm: compile:debug",
+            "sourceMaps": true,
             // "debugWebviews": true,
+            "type": "extensionHost"
+        },
+        {
+            "name": "Launch Extension (Watch)",
+            "args": [
+                "--extensionDevelopmentPath=${workspaceFolder}"
+            ],
+            "name": "Launch Extension (Watch)",
+            "outFiles": [
+                "${workspaceFolder}/dist/**/*.js"
+            ],
+            "request": "launch",
+            "preLaunchTask": "npm: watch",
+            "sourceMaps": true,
             "type": "extensionHost"
         },
         {

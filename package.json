@@ -78,6 +78,14 @@
                     "items": "string",
                     "default": [],
                     "description": "List (array) of additional debuggers to track besides the default ones. Reload of window required"
+                },
+                "mcu-debug.rtos-views.excludeRTOSes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "default": [],
+                    "description": "List (array) of RTOS names to exclude from auto-detection. Use the exact names shown in the panel. Reload of window required"
                 }
             }
         },
@@ -116,6 +124,7 @@
         "packagex": "node ./node_modules/@vscode/vsce/vsce package",
         "lint": "eslint src --ext ts",
         "watch": "node .esbuild.config.js --watch --analyze",
+        "compile:debug": "tsc -noEmit && node .esbuild.config.js --sourcemaps --analyze",
         "test": "node ./src/test/runTest.js",
         "package": "node ./release.js --package",
         "publish": "node ./release.js --publish --vsx-also"
