@@ -18,6 +18,7 @@ const TaskTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
         headerRow1: 'Task',
         headerRow2: 'ID',
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
     },
     name: {
         width: 3,
@@ -55,6 +56,7 @@ const SemaphoreTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
         headerRow1: '',
         headerRow2: 'ID',
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
     },
     address: {
         width: 2,
@@ -87,6 +89,7 @@ const MutexTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
         headerRow1: '',
         headerRow2: 'ID',
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
     },
     address: {
         width: 2,
@@ -116,19 +119,63 @@ const TaskTableItemNames: string[] = Object.keys(TaskTableItems);
 const SemaphoreTableItemNames: string[] = Object.keys(SemaphoreTableItems);
 const MutexTableItemNames: string[] = Object.keys(MutexTableItems);
 
+const QueueTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
+    id: {
+        width: 1,
+        headerRow1: '',
+        headerRow2: 'ID',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
+    },
+    name: {
+        width: 3,
+        headerRow1: 'Queue',
+        headerRow2: 'Name',
+    },
+    length: {
+        width: 1,
+        headerRow1: '',
+        headerRow2: 'Len',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+    },
+    size: {
+        width: 1,
+        headerRow1: '',
+        headerRow2: 'Size',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
+    },
+    readable: {
+        width: 1,
+        headerRow1: 'Read',
+        headerRow2: 'Cnt',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+    },
+    writable: {
+        width: 1,
+        headerRow1: 'Write',
+        headerRow2: 'Cnt',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+    },
+};
+const QueueTableItemNames: string[] = Object.keys(QueueTableItems);
+
 export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private static readonly MAX_SEM_COUNT = 128;
     private static readonly MAX_MUX_COUNT = 128;
+    private static readonly MAX_QUEUE_COUNT = 6;
 
     private taskCBArray: RTOSCommon.RTOSVarHelperMaybe;
     private taskMaxNum: RTOSCommon.RTOSVarHelperMaybe;
     private losTask: RTOSCommon.RTOSVarHelperMaybe;
     private allSem: RTOSCommon.RTOSVarHelperMaybe;
     private allMux: RTOSCommon.RTOSVarHelperMaybe;
+    private allQueue: RTOSCommon.RTOSVarHelperMaybe;
 
     private threads: RTOSCommon.RTOSThreadInfo[] = [];
     private semaphores: RTOSCommon.RTOSDisplayInfo[] = [];
     private mutexes: RTOSCommon.RTOSDisplayInfo[] = [];
+    private queues: RTOSCommon.RTOSDisplayInfo[] = [];
     private semWaiters: Map<string, string[]> = new Map();
     private muxWaiters: Map<string, string[]> = new Map();
 
@@ -182,6 +229,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     true,
                 );
 
+                this.allQueue = await this.getVarIfEmpty(
+                    this.allQueue,
+                    useFrameId,
+                    'g_allQueue',
+                    true,
+                );
+
                 // If any core symbol is found, assume LiteOS is present
                 if (this.taskCBArray || this.taskMaxNum || this.losTask) {
                     this.status = 'initialized';
@@ -232,6 +286,10 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     if (this.allMux) {
                         await this.getMutexInfo(frameId);
                     }
+
+                    if (this.allQueue) {
+                        await this.getQueueInfo(frameId);
+                    }
                 } catch (e) {
                     console.error('RTOSLiteOS.refresh() failed: ', e);
                 }
@@ -253,6 +311,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
             (_) => '',
         );
         const htmlMutexes = this.getHTMLTable(MutexTableItemNames, MutexTableItems, this.mutexes, (_) => '');
+        const htmlQueues = this.getHTMLTable(QueueTableItemNames, QueueTableItems, this.queues, (_) => '');
 
         const tabs = [
             {
@@ -271,6 +330,12 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 title: `Mutexes
                 <vscode-badge appearance="secondary">
                 ${this.mutexes.length}
+                </vscode-badge>`,
+            },
+            {
+                title: `Queues
+                <vscode-badge appearance="secondary">
+                ${this.queues.length}
                 </vscode-badge>`,
             },
         ];
@@ -295,6 +360,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                         ? htmlMutexes.html
                         : this.getNoObjectsCreatedHtml('Mutexes', 'LOS_MuxCreate()').html)
                     : this.getObjectNotAvailableHtml('Mutexes').html,
+            },
+            {
+                content: this.allQueue
+                    ? (this.queues.length > 0
+                        ? htmlQueues.html
+                        : this.getNoObjectsCreatedHtml('Queues', 'LOS_QueueCreate()').html)
+                    : this.getObjectNotAvailableHtml('Queues').html,
             },
         ];
 
@@ -631,6 +703,60 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         }
 
         this.mutexes = mutexes;
+    }
+
+    private async getQueueInfo(frameId: number): Promise<void> {
+        const queues: RTOSCommon.RTOSDisplayInfo[] = [];
+
+        for (let i = 0; i < RTOSLiteOS.MAX_QUEUE_COUNT; i++) {
+            const queueExpr = `g_allQueue[${i}]`;
+
+            try {
+                const queueObj = await this.getExprValChildrenObj(queueExpr, frameId);
+
+                if (!queueObj || typeof queueObj !== 'object' || queueObj instanceof Error) {
+                    continue;
+                }
+
+                const queue = queueObj as RTOSCommon.RTOSStrToValueMap;
+                const queueState = parseInt(queue['queueState']?.val ?? '') || 0;
+
+                if (queueState !== 1) {
+                    // OS_QUEUE_UNUSED = 0, OS_QUEUE_INUSED = 1
+                    continue;
+                }
+
+                const queueID = queue['queueID']?.val ?? '?';
+                const queueName = this.stringFromCharPointer(queue['queueName']?.val);
+                const queueLen = queue['queueLen']?.val ?? '?';
+                const queueSize = queue['queueSize']?.val ?? '?';
+
+                // readWriteableCnt[0] = readable, readWriteableCnt[1] = writable
+                let readable = '?';
+                let writable = '?';
+                try {
+                    readable = (await this.getExprVal(`${queueExpr}.readWriteableCnt[0]`, frameId)) ?? '?';
+                    writable = (await this.getExprVal(`${queueExpr}.readWriteableCnt[1]`, frameId)) ?? '?';
+                } catch (e) {
+                    // ignore
+                }
+
+                queues.push({
+                    display: {
+                        id: { text: queueID },
+                        name: { text: queueName },
+                        length: { text: queueLen },
+                        size: { text: queueSize },
+                        readable: { text: readable },
+                        writable: { text: writable },
+                    },
+                });
+            } catch (e) {
+                console.error(`RTOSLiteOS.getQueueInfo() failed for queue ${i}:`, e);
+            }
+        }
+
+        this.queues = queues;
     }
 
     private getStackInfo(task: RTOSCommon.RTOSStrToValueMap): RTOSCommon.RTOSStackInfo {
