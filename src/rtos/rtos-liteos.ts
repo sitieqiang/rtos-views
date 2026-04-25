@@ -176,6 +176,46 @@ const QueueTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
 };
 const QueueTableItemNames: string[] = Object.keys(QueueTableItems);
 
+const MemboxTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
+    address: {
+        width: 2,
+        headerRow1: '',
+        headerRow2: 'Address',
+    },
+    blkSize: {
+        width: 1,
+        headerRow1: 'Block',
+        headerRow2: 'Size',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+    },
+    blkNum: {
+        width: 1,
+        headerRow1: 'Total',
+        headerRow2: 'Blocks',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+    },
+    allocated: {
+        width: 1,
+        headerRow1: '',
+        headerRow2: 'Alloc',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+    },
+    freeCnt: {
+        width: 1,
+        headerRow1: '',
+        headerRow2: 'Free',
+        colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
+    },
+    usage: {
+        width: 1,
+        headerRow1: 'Pool',
+        headerRow2: 'Usage',
+        colType: RTOSCommon.ColTypeEnum.colTypePercentage,
+    },
+};
+const MemboxTableItemNames: string[] = Object.keys(MemboxTableItems);
+
 export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private static readonly MAX_SEM_COUNT = 128;
     private static readonly MAX_MUX_COUNT = 128;
@@ -187,11 +227,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private allSem: RTOSCommon.RTOSVarHelperMaybe;
     private allMux: RTOSCommon.RTOSVarHelperMaybe;
     private allQueue: RTOSCommon.RTOSVarHelperMaybe;
+    private memboxHead: RTOSCommon.RTOSVarHelperMaybe;
 
     private threads: RTOSCommon.RTOSThreadInfo[] = [];
     private semaphores: RTOSCommon.RTOSDisplayInfo[] = [];
     private mutexes: RTOSCommon.RTOSDisplayInfo[] = [];
     private queues: RTOSCommon.RTOSDisplayInfo[] = [];
+    private memboxes: RTOSCommon.RTOSDisplayInfo[] = [];
     private semWaiters: Map<string, string[]> = new Map();
     private muxWaiters: Map<string, string[]> = new Map();
 
@@ -252,6 +294,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     true,
                 );
 
+                this.memboxHead = await this.getVarIfEmpty(
+                    this.memboxHead,
+                    useFrameId,
+                    'g_memBoxHead',
+                    true,
+                );
+
                 // If any core symbol is found, assume LiteOS is present
                 if (this.taskCBArray || this.taskMaxNum || this.losTask) {
                     this.status = 'initialized';
@@ -306,6 +355,10 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     if (this.allQueue) {
                         await this.getQueueInfo(frameId);
                     }
+
+                    if (this.memboxHead) {
+                        await this.getMemboxInfo(frameId);
+                    }
                 } catch (e) {
                     console.error('RTOSLiteOS.refresh() failed: ', e);
                 }
@@ -328,6 +381,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         );
         const htmlMutexes = this.getHTMLTable(MutexTableItemNames, MutexTableItems, this.mutexes, (_) => '');
         const htmlQueues = this.getHTMLTable(QueueTableItemNames, QueueTableItems, this.queues, (_) => '');
+        const htmlMemboxes = this.getHTMLTable(MemboxTableItemNames, MemboxTableItems, this.memboxes, (_) => '');
 
         const tabs = [
             {
@@ -352,6 +406,12 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 title: `Queues
                 <vscode-badge appearance="secondary">
                 ${this.queues.length}
+                </vscode-badge>`,
+            },
+            {
+                title: `Mem Boxes
+                <vscode-badge appearance="secondary">
+                ${this.memboxes.length}
                 </vscode-badge>`,
             },
         ];
@@ -384,12 +444,19 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                         : this.getNoObjectsCreatedHtml('Queues', 'LOS_QueueCreate()').html)
                     : this.getObjectNotAvailableHtml('Queues').html,
             },
+            {
+                content: this.memboxHead
+                    ? (this.memboxes.length > 0
+                        ? htmlMemboxes.html
+                        : this.getNoObjectsCreatedHtml('Mem Boxes', 'LOS_MemboxInit()').html)
+                    : this.getObjectNotAvailableHtml('Mem Boxes').html,
+            },
         ];
 
         const htmlPanels = this.getHTMLPanels(tabs, views, [], true);
 
         htmlContent.html = htmlPanels;
-        htmlContent.css = htmlThreads.css;
+        htmlContent.css = htmlThreads.css + '\n.rtos-error { color: red; font-weight: bold; }\n';
 
         return htmlContent;
     }
@@ -814,38 +881,40 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     console.log('[RTOSLiteOS] queue', i, 'pendOffset =', pendOffset);
 
                     if (pendOffset) {
-                        // Read waiters
+                        // Read waiters: resolve task name from linked-list node
                         const head0Addr = await this.getExprVal(`&${queueExpr}.readWriteList[0]`, frameId);
                         const pstNext0 = await this.getExprVal(`${queueExpr}.readWriteList[0].pstNext`, frameId);
-                        console.log('[RTOSLiteOS] queue', i, 'head0=', head0Addr, 'pstNext0=', pstNext0);
                         const head0Num = RTOSLiteOS.parseAddr(head0Addr);
                         const next0Num = RTOSLiteOS.parseAddr(pstNext0);
                         if (head0Num !== 0 && next0Num !== 0 && next0Num !== head0Num) {
-                            const pendListAddr0 = pstNext0?.match(/0x[0-9a-fA-F]+/)?.[0];
-                            const nameExpr0 =
-                                `((LosTaskCB*)((char*)(${pendListAddr0}) - (unsigned long)(${pendOffset})))->taskName`;
-                            console.log('[RTOSLiteOS] queue', i, 'read waiter expr:', nameExpr0);
-                            const nameVal0 = await this.getExprVal(nameExpr0, frameId);
-                            console.log('[RTOSLiteOS] queue', i, 'read waiter nameVal:', nameVal0);
-                            const name0 = this.stringFromCharPointer(nameVal0);
-                            readWaiters = name0 !== '?' ? name0 : (pendListAddr0 || pstNext0 || '?');
+                            if (this.isValidPtr(next0Num)) {
+                                const pendListAddr0 = pstNext0?.match(/0x[0-9a-fA-F]+/)?.[0];
+                                const nameExpr0 =
+                                    `((LosTaskCB*)((char*)(${pendListAddr0}) - (unsigned long)(${pendOffset})))->taskName`;
+                                const nameVal0 = await this.getExprVal(nameExpr0, frameId);
+                                const name0 = this.stringFromCharPointer(nameVal0);
+                                readWaiters = name0 !== '?' ? name0 : (pendListAddr0 || pstNext0 || '?');
+                            } else {
+                                readWaiters = this.formatPtrDisplay(pstNext0, pstNext0 || '?');
+                            }
                         }
 
                         // Write waiters
                         const head1Addr = await this.getExprVal(`&${queueExpr}.readWriteList[1]`, frameId);
                         const pstNext1 = await this.getExprVal(`${queueExpr}.readWriteList[1].pstNext`, frameId);
-                        console.log('[RTOSLiteOS] queue', i, 'head1=', head1Addr, 'pstNext1=', pstNext1);
                         const head1Num = RTOSLiteOS.parseAddr(head1Addr);
                         const next1Num = RTOSLiteOS.parseAddr(pstNext1);
                         if (head1Num !== 0 && next1Num !== 0 && next1Num !== head1Num) {
-                            const pendListAddr1 = pstNext1?.match(/0x[0-9a-fA-F]+/)?.[0];
-                            const nameExpr1 =
-                                `((LosTaskCB*)((char*)(${pendListAddr1}) - (unsigned long)(${pendOffset})))->taskName`;
-                            console.log('[RTOSLiteOS] queue', i, 'write waiter expr:', nameExpr1);
-                            const nameVal1 = await this.getExprVal(nameExpr1, frameId);
-                            console.log('[RTOSLiteOS] queue', i, 'write waiter nameVal:', nameVal1);
-                            const name1 = this.stringFromCharPointer(nameVal1);
-                            writeWaiters = name1 !== '?' ? name1 : (pendListAddr1 || pstNext1 || '?');
+                            if (this.isValidPtr(next1Num)) {
+                                const pendListAddr1 = pstNext1?.match(/0x[0-9a-fA-F]+/)?.[0];
+                                const nameExpr1 =
+                                    `((LosTaskCB*)((char*)(${pendListAddr1}) - (unsigned long)(${pendOffset})))->taskName`;
+                                const nameVal1 = await this.getExprVal(nameExpr1, frameId);
+                                const name1 = this.stringFromCharPointer(nameVal1);
+                                writeWaiters = name1 !== '?' ? name1 : (pendListAddr1 || pstNext1 || '?');
+                            } else {
+                                writeWaiters = this.formatPtrDisplay(pstNext1, pstNext1 || '?');
+                            }
                         }
                     }
                 } catch (e) {
@@ -870,6 +939,86 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         }
 
         this.queues = queues;
+    }
+
+    private async getMemboxInfo(frameId: number): Promise<void> {
+        const memboxes: RTOSCommon.RTOSDisplayInfo[] = [];
+
+        try {
+            // Traverse the g_memBoxHead linked list
+            let poolAddrRaw = await this.getExprVal('g_memBoxHead', frameId);
+            let iterations = 0;
+            while (poolAddrRaw && iterations < 50) {
+                iterations++;
+                const addrNum = RTOSLiteOS.parseAddr(poolAddrRaw);
+                console.log('[RTOSLiteOS] membox pool', iterations, 'addrNum:', addrNum);
+                if (addrNum === 0) {
+                    break;
+                }
+                const poolHex = RTOSCommon.hexFormat(addrNum);
+
+                const blkSize = await this.getExprVal(`((LOS_MEMBOX_INFO*)${poolHex})->uwBlkSize`, frameId);
+                const blkNum = await this.getExprVal(`((LOS_MEMBOX_INFO*)${poolHex})->uwBlkNum`, frameId);
+                const blkCnt = await this.getExprVal(`((LOS_MEMBOX_INFO*)${poolHex})->uwBlkCnt`, frameId);
+
+                const blkSizeNum = parseInt(blkSize ?? '') || 0;
+                const blkNumNum = parseInt(blkNum ?? '') || 0;
+                const blkCntNum = parseInt(blkCnt ?? '') || 0;
+                const freeNum = blkNumNum > blkCntNum ? blkNumNum - blkCntNum : 0;
+                const usagePct = blkNumNum > 0 ? Math.round((blkCntNum / blkNumNum) * 100) : 0;
+
+                // Try to resolve the variable name via GDB's info symbol
+                let poolName = poolHex;
+                try {
+                    const symResult = await this.session.customRequest('evaluate', {
+                        expression: `info symbol ${poolHex}`,
+                        frameId: frameId,
+                        context: 'repl',
+                    });
+                    if (symResult) {
+                        let symStr = '';
+                        if (symResult.result) {
+                            symStr = String(symResult.result);
+                        } else if (symResult.outOfBandRecord) {
+                            for (const record of symResult.outOfBandRecord) {
+                                if (record.type === 'console' && record.output) {
+                                    symStr += record.output;
+                                }
+                            }
+                        }
+                        // Valid symbol name must be a C identifier (not a GDB MI JSON response)
+                        const nameMatch = symStr.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
+                        if (nameMatch) {
+                            poolName = nameMatch[1];
+                        }
+                    }
+                } catch (e) {
+                    // ignore, use hex address
+                }
+
+                memboxes.push({
+                    display: {
+                        address: { text: poolName },
+                        blkSize: { text: blkSize ?? '?' },
+                        blkNum: { text: blkNum ?? '?' },
+                        allocated: { text: blkCnt ?? '?' },
+                        freeCnt: { text: freeNum.toString() },
+                        usage: { text: `${usagePct}%`, value: usagePct },
+                    },
+                });
+
+                // Follow nextMemBox to next pool
+                const nextRaw = await this.getExprVal(
+                    `((LOS_MEMBOX_INFO*)${poolHex})->nextMemBox`,
+                    frameId,
+                );
+                poolAddrRaw = nextRaw;
+            }
+        } catch (e) {
+            console.error('RTOSLiteOS.getMemboxInfo() failed:', e);
+        }
+
+        this.memboxes = memboxes;
     }
 
     private getStackInfo(task: RTOSCommon.RTOSStrToValueMap): RTOSCommon.RTOSStackInfo {
@@ -928,5 +1077,23 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         }
         const match = val.match(/0x[0-9a-fA-F]+/);
         return match ? parseInt(match[0]) : 0;
+    }
+
+    /** Returns true if the address looks like a valid RAM pointer (not a sentinel/corrupted value) */
+    private isValidPtr(addr: number): boolean {
+        return addr >= 0x10000000 && addr < 0x20000000;
+    }
+
+    /** Format a pointer value for display; wraps corrupted/debug-sentinel values in red */
+    private formatPtrDisplay(addrVal: string | undefined, label: string): string {
+        const num = RTOSLiteOS.parseAddr(addrVal);
+        if (num === 0) {
+            return '-';
+        }
+        if (this.isValidPtr(num)) {
+            return label;
+        }
+        // Corrupted/sentinel address - show in red
+        return `<span class="rtos-error">${addrVal}</span>`;
     }
 }
