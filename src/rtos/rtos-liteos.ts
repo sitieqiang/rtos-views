@@ -42,6 +42,11 @@ const TaskTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
         colGapAfter: 1,
     },
+    pend: {
+        width: 3,
+        headerRow1: '',
+        headerRow2: 'Pending',
+    },
     stack: {
         width: 4,
         headerRow1: 'Stack',
@@ -145,17 +150,28 @@ const QueueTableItems: { [key: string]: RTOSCommon.DisplayColumnItem } = {
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
         colGapAfter: 1,
     },
-    readable: {
+    msg: {
         width: 1,
-        headerRow1: 'Read',
-        headerRow2: 'Cnt',
+        headerRow1: '',
+        headerRow2: 'Msg',
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
     },
-    writable: {
+    free: {
         width: 1,
-        headerRow1: 'Write',
-        headerRow2: 'Cnt',
+        headerRow1: '',
+        headerRow2: 'Free',
         colType: RTOSCommon.ColTypeEnum.colTypeNumeric,
+        colGapAfter: 1,
+    },
+    rwait: {
+        width: 3,
+        headerRow1: 'Waiting',
+        headerRow2: 'Readers',
+    },
+    wwait: {
+        width: 3,
+        headerRow1: 'Waiting',
+        headerRow2: 'Writers',
     },
 };
 const QueueTableItemNames: string[] = Object.keys(QueueTableItems);
@@ -163,7 +179,7 @@ const QueueTableItemNames: string[] = Object.keys(QueueTableItems);
 export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private static readonly MAX_SEM_COUNT = 128;
     private static readonly MAX_MUX_COUNT = 128;
-    private static readonly MAX_QUEUE_COUNT = 6;
+    private static readonly MAX_QUEUE_COUNT = 128;
 
     private taskCBArray: RTOSCommon.RTOSVarHelperMaybe;
     private taskMaxNum: RTOSCommon.RTOSVarHelperMaybe;
@@ -456,6 +472,28 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 stackUsedPercent = Math.round((stackInfo.stackUsed / stackInfo.stackSize) * 100);
             }
 
+            // Resolve the pending object for PEND tasks
+            let pendText = '-';
+            if ((taskStatus & 0x0008) || (taskStatus & 0x0080)) {
+                const taskSemRaw = task['taskSem']?.val;
+                const taskMuxRaw = task['taskMux']?.val;
+                if (taskSemRaw && RTOSLiteOS.parseAddr(taskSemRaw) !== 0) {
+                    try {
+                        const semIdStr = await this.getExprVal(`((LosSemCB*)${taskSemRaw})->semID`, frameId);
+                        pendText = 'Sem ' + (semIdStr ?? '?');
+                    } catch {
+                        pendText = 'Sem ' + taskSemRaw;
+                    }
+                } else if (taskMuxRaw && RTOSLiteOS.parseAddr(taskMuxRaw) !== 0) {
+                    try {
+                        const muxIdStr = await this.getExprVal(`((LosMuxCB*)${taskMuxRaw})->muxID`, frameId);
+                        pendText = 'Mux ' + (muxIdStr ?? '?');
+                    } catch {
+                        pendText = 'Mux ' + taskMuxRaw;
+                    }
+                }
+            }
+
             threads.push({
                 display: {
                     id: { text: taskID.toString() },
@@ -463,6 +501,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     address: { text: '?' },
                     state: { text: state },
                     priority: { text: priority },
+                    pend: { text: pendText },
                     stack: { text: stackUsedText, value: stackUsedPercent },
                 },
                 stackInfo,
@@ -548,6 +587,28 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
 
                 const running = taskID === runTaskID;
 
+                // Resolve the pending object (semaphore or mutex) for PEND tasks
+                let pendText = '-';
+                if ((taskStatus & 0x0008) || (taskStatus & 0x0080)) { // PEND or PEND_TIME
+                    const taskSemRaw = task['taskSem']?.val;
+                    const taskMuxRaw = task['taskMux']?.val;
+                    if (taskSemRaw && RTOSLiteOS.parseAddr(taskSemRaw) !== 0) {
+                        try {
+                            const semIdStr = await this.getExprVal(`((LosSemCB*)${taskSemRaw})->semID`, frameId);
+                            pendText = 'Sem ' + (semIdStr ?? '?');
+                        } catch {
+                            pendText = 'Sem ' + taskSemRaw;
+                        }
+                    } else if (taskMuxRaw && RTOSLiteOS.parseAddr(taskMuxRaw) !== 0) {
+                        try {
+                            const muxIdStr = await this.getExprVal(`((LosMuxCB*)${taskMuxRaw})->muxID`, frameId);
+                            pendText = 'Mux ' + (muxIdStr ?? '?');
+                        } catch {
+                            pendText = 'Mux ' + taskMuxRaw;
+                        }
+                    }
+                }
+
                 threads.push({
                     display: {
                         id: { text: taskID.toString() },
@@ -555,6 +616,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                         address: { text: addressHexString },
                         state: { text: state },
                         priority: { text: priority },
+                        pend: { text: pendText },
                         stack: { text: stackUsedText, value: stackUsedPercent },
                     },
                     stackInfo,
@@ -731,14 +793,63 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 const queueLen = queue['queueLen']?.val ?? '?';
                 const queueSize = queue['queueSize']?.val ?? '?';
 
-                // readWriteableCnt[0] = readable, readWriteableCnt[1] = writable
-                let readable = '?';
-                let writable = '?';
+                // readWriteableCnt[0] = msg count, readWriteableCnt[1] = free count
+                let msgCount = '?';
+                let freeCount = '?';
                 try {
-                    readable = (await this.getExprVal(`${queueExpr}.readWriteableCnt[0]`, frameId)) ?? '?';
-                    writable = (await this.getExprVal(`${queueExpr}.readWriteableCnt[1]`, frameId)) ?? '?';
+                    msgCount = (await this.getExprVal(`${queueExpr}.readWriteableCnt[0]`, frameId)) ?? '?';
+                    freeCount = (await this.getExprVal(`${queueExpr}.readWriteableCnt[1]`, frameId)) ?? '?';
                 } catch (e) {
                     // ignore
+                }
+
+                // Traverse read/write waiter lists to get task names.
+                let readWaiters = '-';
+                let writeWaiters = '-';
+                try {
+                    const pendOffset = await this.getExprVal(
+                        '(unsigned long)&((LosTaskCB*)0)->pendList',
+                        frameId,
+                    );
+                    console.log('[RTOSLiteOS] queue', i, 'pendOffset =', pendOffset);
+
+                    if (pendOffset) {
+                        // Read waiters
+                        const head0Addr = await this.getExprVal(`&${queueExpr}.readWriteList[0]`, frameId);
+                        const pstNext0 = await this.getExprVal(`${queueExpr}.readWriteList[0].pstNext`, frameId);
+                        console.log('[RTOSLiteOS] queue', i, 'head0=', head0Addr, 'pstNext0=', pstNext0);
+                        const head0Num = RTOSLiteOS.parseAddr(head0Addr);
+                        const next0Num = RTOSLiteOS.parseAddr(pstNext0);
+                        if (head0Num !== 0 && next0Num !== 0 && next0Num !== head0Num) {
+                            const pendListAddr0 = pstNext0?.match(/0x[0-9a-fA-F]+/)?.[0];
+                            const nameExpr0 =
+                                `((LosTaskCB*)((char*)(${pendListAddr0}) - (unsigned long)(${pendOffset})))->taskName`;
+                            console.log('[RTOSLiteOS] queue', i, 'read waiter expr:', nameExpr0);
+                            const nameVal0 = await this.getExprVal(nameExpr0, frameId);
+                            console.log('[RTOSLiteOS] queue', i, 'read waiter nameVal:', nameVal0);
+                            const name0 = this.stringFromCharPointer(nameVal0);
+                            readWaiters = name0 !== '?' ? name0 : (pendListAddr0 || pstNext0 || '?');
+                        }
+
+                        // Write waiters
+                        const head1Addr = await this.getExprVal(`&${queueExpr}.readWriteList[1]`, frameId);
+                        const pstNext1 = await this.getExprVal(`${queueExpr}.readWriteList[1].pstNext`, frameId);
+                        console.log('[RTOSLiteOS] queue', i, 'head1=', head1Addr, 'pstNext1=', pstNext1);
+                        const head1Num = RTOSLiteOS.parseAddr(head1Addr);
+                        const next1Num = RTOSLiteOS.parseAddr(pstNext1);
+                        if (head1Num !== 0 && next1Num !== 0 && next1Num !== head1Num) {
+                            const pendListAddr1 = pstNext1?.match(/0x[0-9a-fA-F]+/)?.[0];
+                            const nameExpr1 =
+                                `((LosTaskCB*)((char*)(${pendListAddr1}) - (unsigned long)(${pendOffset})))->taskName`;
+                            console.log('[RTOSLiteOS] queue', i, 'write waiter expr:', nameExpr1);
+                            const nameVal1 = await this.getExprVal(nameExpr1, frameId);
+                            console.log('[RTOSLiteOS] queue', i, 'write waiter nameVal:', nameVal1);
+                            const name1 = this.stringFromCharPointer(nameVal1);
+                            writeWaiters = name1 !== '?' ? name1 : (pendListAddr1 || pstNext1 || '?');
+                        }
+                    }
+                } catch (e) {
+                    console.log('[RTOSLiteOS] queue', i, 'waiter traversal error:', e);
                 }
 
                 queues.push({
@@ -747,8 +858,10 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                         name: { text: queueName },
                         length: { text: queueLen },
                         size: { text: queueSize },
-                        readable: { text: readable },
-                        writable: { text: writable },
+                        msg: { text: msgCount },
+                        free: { text: freeCount },
+                        rwait: { text: readWaiters },
+                        wwait: { text: writeWaiters },
                     },
                 });
             } catch (e) {
