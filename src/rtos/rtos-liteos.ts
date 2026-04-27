@@ -334,7 +334,6 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
             }
 
             const doRefresh = async () => {
-                const timer = new RTOSCommon.HrTimer();
                 try {
                     if (this.taskCBArray && this.taskMaxNum) {
                         const numTasksStr = await this.taskMaxNum?.getValue(frameId);
@@ -344,44 +343,22 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                         // Fallback: show only the current running task
                         await this.getCurrentTaskInfo(frameId);
                     }
-                    console.log(`[RTOSLiteOS] Tasks: ${timer.deltaMs()}ms`);
 
-                    // Run remaining panels in parallel since they are independent
-                    const panelPromises: Promise<void>[] = [];
                     if (this.allSem) {
-                        timer.restart();
-                        panelPromises.push(
-                            this.getSemaphoreInfo(frameId).then(() =>
-                                console.log(`[RTOSLiteOS] Semaphores: ${timer.deltaMs()}ms`),
-                            ),
-                        );
-                    }
-                    if (this.allMux) {
-                        timer.restart();
-                        panelPromises.push(
-                            this.getMutexInfo(frameId).then(() =>
-                                console.log(`[RTOSLiteOS] Mutexes: ${timer.deltaMs()}ms`),
-                            ),
-                        );
-                    }
-                    if (this.allQueue) {
-                        timer.restart();
-                        panelPromises.push(
-                            this.getQueueInfo(frameId).then(() =>
-                                console.log(`[RTOSLiteOS] Queues: ${timer.deltaMs()}ms`),
-                            ),
-                        );
-                    }
-                    if (this.memboxHead) {
-                        timer.restart();
-                        panelPromises.push(
-                            this.getMemboxInfo(frameId).then(() =>
-                                console.log(`[RTOSLiteOS] MemBoxes: ${timer.deltaMs()}ms`),
-                            ),
-                        );
+                        await this.getSemaphoreInfo(frameId);
                     }
 
-                    await Promise.all(panelPromises);
+                    if (this.allMux) {
+                        await this.getMutexInfo(frameId);
+                    }
+
+                    if (this.allQueue) {
+                        await this.getQueueInfo(frameId);
+                    }
+
+                    if (this.memboxHead) {
+                        await this.getMemboxInfo(frameId);
+                    }
                 } catch (e) {
                     console.error('RTOSLiteOS.refresh() failed: ', e);
                 }
@@ -739,10 +716,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private async getSemaphoreInfo(frameId: number): Promise<void> {
         const semaphores: RTOSCommon.RTOSDisplayInfo[] = [];
 
-        // Batch-discover active entries (saves ~200+ DAP calls over full 128 scan)
-        const activeIndices = await this.findActiveIndices('g_allSem', 'semStat', RTOSLiteOS.MAX_SEM_COUNT, frameId);
-
-        for (const i of activeIndices) {
+        for (let i = 0; i < RTOSLiteOS.MAX_SEM_COUNT; i++) {
             const semExpr = `g_allSem[${i}]`;
 
             try {
@@ -753,6 +727,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 }
 
                 const sem = semObj as RTOSCommon.RTOSStrToValueMap;
+                const semStat = parseInt(sem['semStat']?.val ?? '') || 0;
+
+                if (semStat !== 1) {
+                    // OS_SEM_USED = 1
+                    continue;
+                }
+
                 const semID = sem['semID']?.val ?? '?';
                 const count = sem['semCount']?.val ?? '?';
                 const maxCount = sem['maxSemCount']?.val ?? '?';
@@ -790,10 +771,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private async getMutexInfo(frameId: number): Promise<void> {
         const mutexes: RTOSCommon.RTOSDisplayInfo[] = [];
 
-        // Batch-discover active entries
-        const activeIndices = await this.findActiveIndices('g_allMux', 'muxStat', RTOSLiteOS.MAX_MUX_COUNT, frameId);
-
-        for (const i of activeIndices) {
+        for (let i = 0; i < RTOSLiteOS.MAX_MUX_COUNT; i++) {
             const muxExpr = `g_allMux[${i}]`;
 
             try {
@@ -804,6 +782,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 }
 
                 const mux = muxObj as RTOSCommon.RTOSStrToValueMap;
+                const muxStat = parseInt(mux['muxStat']?.val ?? '') || 0;
+
+                if (muxStat !== 1) {
+                    // OS_MUX_USED = 1
+                    continue;
+                }
+
                 const muxID = mux['muxID']?.val ?? '?';
                 const muxCount = mux['muxCount']?.val ?? '?';
 
@@ -852,21 +837,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private async getQueueInfo(frameId: number): Promise<void> {
         const queues: RTOSCommon.RTOSDisplayInfo[] = [];
 
-        // Batch-discover active entries (saves ~200+ DAP calls)
-        const activeIndices = await this.findActiveIndices('g_allQueue', 'queueState', RTOSLiteOS.MAX_QUEUE_COUNT, frameId);
-
-        // pendOffset is invariant — compute once before the loop
-        let pendOffset: string | undefined;
-        try {
-            pendOffset = await this.getExprVal(
-                '(unsigned long)&((LosTaskCB*)0)->pendList',
-                frameId,
-            );
-        } catch (e) {
-            console.log('[RTOSLiteOS] pendOffset fetch failed:', e);
-        }
-
-        for (const i of activeIndices) {
+        for (let i = 0; i < RTOSLiteOS.MAX_QUEUE_COUNT; i++) {
             const queueExpr = `g_allQueue[${i}]`;
 
             try {
@@ -877,6 +848,13 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 }
 
                 const queue = queueObj as RTOSCommon.RTOSStrToValueMap;
+                const queueState = parseInt(queue['queueState']?.val ?? '') || 0;
+
+                if (queueState !== 1) {
+                    // OS_QUEUE_UNUSED = 0, OS_QUEUE_INUSED = 1
+                    continue;
+                }
+
                 const queueID = queue['queueID']?.val ?? '?';
                 const queueName = this.stringFromCharPointer(queue['queueName']?.val);
                 const queueLen = queue['queueLen']?.val ?? '?';
@@ -895,8 +873,14 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 // Traverse read/write waiter lists to get task names.
                 let readWaiters = '-';
                 let writeWaiters = '-';
-                if (pendOffset) {
-                    try {
+                try {
+                    const pendOffset = await this.getExprVal(
+                        '(unsigned long)&((LosTaskCB*)0)->pendList',
+                        frameId,
+                    );
+                    console.log('[RTOSLiteOS] queue', i, 'pendOffset =', pendOffset);
+
+                    if (pendOffset) {
                         // Read waiters: resolve task name from linked-list node
                         const head0Addr = await this.getExprVal(`&${queueExpr}.readWriteList[0]`, frameId);
                         const pstNext0 = await this.getExprVal(`${queueExpr}.readWriteList[0].pstNext`, frameId);
@@ -932,9 +916,9 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                                 writeWaiters = this.formatPtrDisplay(pstNext1, pstNext1 || '?');
                             }
                         }
-                    } catch (e) {
-                        console.log('[RTOSLiteOS] queue', i, 'waiter traversal error:', e);
                     }
+                } catch (e) {
+                    console.log('[RTOSLiteOS] queue', i, 'waiter traversal error:', e);
                 }
 
                 queues.push({
@@ -1035,60 +1019,6 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         }
 
         this.memboxes = memboxes;
-    }
-
-    /**
-     * Find active indices by reading status fields in batches of 2 using
-     * simple addition (g_allSem[i].semStat + g_allSem[i+1].semStat * 2).
-     * This cuts round-trips in half compared to individual reads.
-     * Falls back to individual reads if batching fails.
-     */
-    private async findActiveIndices(
-        baseExpr: string,
-        fieldName: string,
-        maxCount: number,
-        frameId: number,
-        activeValue: number = 1,
-    ): Promise<number[]> {
-        const active: number[] = [];
-
-        for (let start = 0; start < maxCount; start += 2) {
-            const end = Math.min(start + 2, maxCount);
-            const batchLen = end - start;
-
-            // Try batch: val0 + val1 * 2 (returns 0,1,2,3)
-            let batchOk = false;
-            try {
-                const v0 = `${baseExpr}[${start}].${fieldName}`;
-                const v1 = batchLen > 1 ? `${baseExpr}[${start + 1}].${fieldName}` : '0';
-                const expr = v1 !== '0' ? `${v0} + ${v1} * 2` : v0;
-                const result = await this.getExprVal(expr, frameId);
-                if (result) {
-                    const packed = parseInt(result);
-                    if (!isNaN(packed)) {
-                        if ((packed & 1) && batchLen >= 1) active.push(start);
-                        if ((packed & 2) && batchLen >= 2) active.push(start + 1);
-                        batchOk = true;
-                    }
-                }
-            } catch {
-                // fall through
-            }
-
-            if (batchOk) continue;
-
-            // Fallback: individual reads
-            for (let i = start; i < end; i++) {
-                try {
-                    const val = await this.getExprVal(`${baseExpr}[${i}].${fieldName}`, frameId);
-                    if (parseInt(val ?? '0') === activeValue) {
-                        active.push(i);
-                    }
-                } catch { /* skip */ }
-            }
-        }
-
-        return active;
     }
 
     private getStackInfo(task: RTOSCommon.RTOSStrToValueMap): RTOSCommon.RTOSStackInfo {
