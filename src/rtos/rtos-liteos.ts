@@ -883,57 +883,76 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 const queueSize = queue['queueSize']?.val ?? '?';
 
                 // readWriteableCnt[0] = msg count, readWriteableCnt[1] = free count
+                // Parse from childrenObj value string (e.g. "{3, 5}") instead of separate evaluate calls
                 let msgCount = '?';
                 let freeCount = '?';
-                try {
-                    msgCount = (await this.getExprVal(`${queueExpr}.readWriteableCnt[0]`, frameId)) ?? '?';
-                    freeCount = (await this.getExprVal(`${queueExpr}.readWriteableCnt[1]`, frameId)) ?? '?';
-                } catch (e) {
-                    // ignore
+                const rwcVal = queue['readWriteableCnt']?.val;
+                if (rwcVal) {
+                    const nums = rwcVal.match(/\d+/g);
+                    if (nums && nums.length >= 2) {
+                        msgCount = nums[0];
+                        freeCount = nums[1];
+                    }
                 }
 
                 // Traverse read/write waiter lists to get task names.
                 let readWaiters = '-';
                 let writeWaiters = '-';
                 if (pendOffset) {
+                    // Fast check: does this queue have any waiters? (1 call instead of 4)
+                    let hasAnyWaiter = false;
                     try {
-                        // Read waiters: resolve task name from linked-list node
-                        const head0Addr = await this.getExprVal(`&${queueExpr}.readWriteList[0]`, frameId);
-                        const pstNext0 = await this.getExprVal(`${queueExpr}.readWriteList[0].pstNext`, frameId);
-                        const head0Num = RTOSLiteOS.parseAddr(head0Addr);
-                        const next0Num = RTOSLiteOS.parseAddr(pstNext0);
-                        if (head0Num !== 0 && next0Num !== 0 && next0Num !== head0Num) {
-                            if (this.isValidPtr(next0Num)) {
-                                const pendListAddr0 = pstNext0?.match(/0x[0-9a-fA-F]+/)?.[0];
-                                const nameExpr0 =
-                                    `((LosTaskCB*)((char*)(${pendListAddr0}) - (unsigned long)(${pendOffset})))->taskName`;
-                                const nameVal0 = await this.getExprVal(nameExpr0, frameId);
-                                const name0 = this.stringFromCharPointer(nameVal0);
-                                readWaiters = name0 !== '?' ? name0 : (pendListAddr0 || pstNext0 || '?');
-                            } else {
-                                readWaiters = this.formatPtrDisplay(pstNext0, pstNext0 || '?');
-                            }
-                        }
+                        const waiterCheck = await this.getExprVal(
+                            `(unsigned long)${queueExpr}.readWriteList[0].pstNext != (unsigned long)&${queueExpr}.readWriteList[0]` +
+                            ` || (unsigned long)${queueExpr}.readWriteList[1].pstNext != (unsigned long)&${queueExpr}.readWriteList[1]`,
+                            frameId,
+                        );
+                        hasAnyWaiter = parseInt(waiterCheck ?? '0') !== 0;
+                    } catch {
+                        // fall through to full traversal
+                        hasAnyWaiter = true; // be safe
+                    }
 
-                        // Write waiters
-                        const head1Addr = await this.getExprVal(`&${queueExpr}.readWriteList[1]`, frameId);
-                        const pstNext1 = await this.getExprVal(`${queueExpr}.readWriteList[1].pstNext`, frameId);
-                        const head1Num = RTOSLiteOS.parseAddr(head1Addr);
-                        const next1Num = RTOSLiteOS.parseAddr(pstNext1);
-                        if (head1Num !== 0 && next1Num !== 0 && next1Num !== head1Num) {
-                            if (this.isValidPtr(next1Num)) {
-                                const pendListAddr1 = pstNext1?.match(/0x[0-9a-fA-F]+/)?.[0];
-                                const nameExpr1 =
-                                    `((LosTaskCB*)((char*)(${pendListAddr1}) - (unsigned long)(${pendOffset})))->taskName`;
-                                const nameVal1 = await this.getExprVal(nameExpr1, frameId);
-                                const name1 = this.stringFromCharPointer(nameVal1);
-                                writeWaiters = name1 !== '?' ? name1 : (pendListAddr1 || pstNext1 || '?');
-                            } else {
-                                writeWaiters = this.formatPtrDisplay(pstNext1, pstNext1 || '?');
+                    if (hasAnyWaiter) {
+                        try {
+                            // Read waiters: resolve task name from linked-list node
+                            const head0Addr = await this.getExprVal(`&${queueExpr}.readWriteList[0]`, frameId);
+                            const pstNext0 = await this.getExprVal(`${queueExpr}.readWriteList[0].pstNext`, frameId);
+                            const head0Num = RTOSLiteOS.parseAddr(head0Addr);
+                            const next0Num = RTOSLiteOS.parseAddr(pstNext0);
+                            if (head0Num !== 0 && next0Num !== 0 && next0Num !== head0Num) {
+                                if (this.isValidPtr(next0Num)) {
+                                    const pendListAddr0 = pstNext0?.match(/0x[0-9a-fA-F]+/)?.[0];
+                                    const nameExpr0 =
+                                        `((LosTaskCB*)((char*)(${pendListAddr0}) - (unsigned long)(${pendOffset})))->taskName`;
+                                    const nameVal0 = await this.getExprVal(nameExpr0, frameId);
+                                    const name0 = this.stringFromCharPointer(nameVal0);
+                                    readWaiters = name0 !== '?' ? name0 : (pendListAddr0 || pstNext0 || '?');
+                                } else {
+                                    readWaiters = this.formatPtrDisplay(pstNext0, pstNext0 || '?');
+                                }
                             }
+
+                            // Write waiters
+                            const head1Addr = await this.getExprVal(`&${queueExpr}.readWriteList[1]`, frameId);
+                            const pstNext1 = await this.getExprVal(`${queueExpr}.readWriteList[1].pstNext`, frameId);
+                            const head1Num = RTOSLiteOS.parseAddr(head1Addr);
+                            const next1Num = RTOSLiteOS.parseAddr(pstNext1);
+                            if (head1Num !== 0 && next1Num !== 0 && next1Num !== head1Num) {
+                                if (this.isValidPtr(next1Num)) {
+                                    const pendListAddr1 = pstNext1?.match(/0x[0-9a-fA-F]+/)?.[0];
+                                    const nameExpr1 =
+                                        `((LosTaskCB*)((char*)(${pendListAddr1}) - (unsigned long)(${pendOffset})))->taskName`;
+                                    const nameVal1 = await this.getExprVal(nameExpr1, frameId);
+                                    const name1 = this.stringFromCharPointer(nameVal1);
+                                    writeWaiters = name1 !== '?' ? name1 : (pendListAddr1 || pstNext1 || '?');
+                                } else {
+                                    writeWaiters = this.formatPtrDisplay(pstNext1, pstNext1 || '?');
+                                }
+                            }
+                        } catch (e) {
+                            console.log('[RTOSLiteOS] queue', i, 'waiter traversal error:', e);
                         }
-                    } catch (e) {
-                        console.log('[RTOSLiteOS] queue', i, 'waiter traversal error:', e);
                     }
                 }
 
@@ -1040,8 +1059,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     /**
      * Find active indices by reading each entry's status field individually.
      * Since panels run in parallel, the total scan time is max(N entries × N panels),
-     * not sum. Each call reads a single status field (not full children struct),
-     * which is the fastest reliable approach.
+     * not sum. Each call reads a single status field (not full children struct).
      */
     private async findActiveIndices(
         baseExpr: string,
@@ -1051,14 +1069,6 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         activeValue: number = 1,
     ): Promise<number[]> {
         const active: number[] = [];
-
-        // Quick check: try a single entry to confirm status field format
-        try {
-            const testVal = await this.getExprVal(`${baseExpr}[0].${fieldName}`, frameId);
-            console.log(`[RTOSLiteOS] ${baseExpr}[0].${fieldName} =`, testVal);
-        } catch (e) {
-            console.log(`[RTOSLiteOS] ${baseExpr}[0].${fieldName} error:`, e);
-        }
 
         for (let i = 0; i < maxCount; i++) {
             try {
@@ -1070,7 +1080,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 // skip entries that can't be read
             }
         }
-        console.log(`[RTOSLiteOS] ${baseExpr} active indices:`, active);
+
         return active;
     }
 
