@@ -516,9 +516,15 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private getNoTasksFoundHtml(): RTOSCommon.HtmlInfo {
         const hasSymbols = !!(this.taskCBArray || this.taskMaxNum || this.losTask);
         const missingSymbols = [];
-        if (!this.taskCBArray) missingSymbols.push('g_taskCBArray');
-        if (!this.taskMaxNum) missingSymbols.push('g_taskMaxNum');
-        if (!this.losTask) missingSymbols.push('g_losTask');
+        if (!this.taskCBArray) {
+            missingSymbols.push('g_taskCBArray');
+        }
+        if (!this.taskMaxNum) {
+            missingSymbols.push('g_taskMaxNum');
+        }
+        if (!this.losTask) {
+            missingSymbols.push('g_losTask');
+        }
 
         let extraMsg = '';
         if (hasSymbols && missingSymbols.length > 0) {
