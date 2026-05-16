@@ -136,15 +136,26 @@ export class RTOSSession {
 
             const doRefresh = () => {
                 if (this.rtos) {
+                    const rtosName = this.rtos.name;
+                    const refreshStart = Date.now();
                     const candidateRefresh = this.rtos.onStopped(frameId);
                     const timeout = new Promise<void>((_, reject) => {
                         setTimeout(() => reject(new Error('timeout')), CANDIDATE_TIMEOUT_MS);
                     });
                     Promise.race([candidateRefresh, timeout]).then(() => {
+                        const htmlStart = Date.now();
                         this.htmlContent = this.rtos?.getHTML() || defaultHtmlInfo;
+                        const htmlDone = Date.now();
+                        console.log(
+                            `[rtos-views] ${rtosName} render complete: ` +
+                            `refresh=${htmlStart - refreshStart}ms, ` +
+                            `html=${htmlDone - htmlStart}ms, ` +
+                            `total=${htmlDone - refreshStart}ms`
+                        );
                         // If the HTML has no actual data table and we have more candidates, try next.
                         if (this.detectedCandidates.length > 0 && this.htmlContent.html) {
-                            const hasDataTable = this.htmlContent.html.includes('<table');
+                            const hasDataTable = this.htmlContent.html.includes('<table') ||
+                                this.htmlContent.html.includes('<vscode-data-grid');
                             if (!hasDataTable) {
                                 console.log('[rtos-views] RTOS', this.rtos?.name, 'has no data table, next candidate');
                                 tryNextCandidate();

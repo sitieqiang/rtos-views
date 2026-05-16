@@ -425,6 +425,7 @@ export abstract class RTOSBase {
         let exprVar = this.exprValues.get(expr);
         if (!exprVar) {
             exprVar = new RTOSVarHelper(expr, this);
+            this.exprValues.set(expr, exprVar);
         }
         return exprVar.getValue(frameId);
     }
@@ -433,6 +434,7 @@ export abstract class RTOSBase {
         let exprVar = this.exprValues.get(expr);
         if (!exprVar) {
             exprVar = new RTOSVarHelper(expr, this);
+            this.exprValues.set(expr, exprVar);
         }
         return exprVar.getVarChildren(frameId);
     }

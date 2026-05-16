@@ -228,6 +228,11 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
     private allMux: RTOSCommon.RTOSVarHelperMaybe;
     private allQueue: RTOSCommon.RTOSVarHelperMaybe;
     private memboxHead: RTOSCommon.RTOSVarHelperMaybe;
+    private semLimit: RTOSCommon.RTOSVarHelperMaybe;
+    private muxLimit: RTOSCommon.RTOSVarHelperMaybe;
+    private queueLimit: RTOSCommon.RTOSVarHelperMaybe;
+    private taskPendListOffset: string | undefined;
+    private stringCache: Map<number, string> = new Map();
 
     private threads: RTOSCommon.RTOSThreadInfo[] = [];
     private semaphores: RTOSCommon.RTOSDisplayInfo[] = [];
@@ -301,6 +306,27 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                     true,
                 );
 
+                this.semLimit = await this.getVarIfEmpty(
+                    this.semLimit,
+                    useFrameId,
+                    'LOSCFG_BASE_IPC_SEM_LIMIT',
+                    true,
+                );
+
+                this.muxLimit = await this.getVarIfEmpty(
+                    this.muxLimit,
+                    useFrameId,
+                    'LOSCFG_BASE_IPC_MUX_LIMIT',
+                    true,
+                );
+
+                this.queueLimit = await this.getVarIfEmpty(
+                    this.queueLimit,
+                    useFrameId,
+                    'LOSCFG_BASE_IPC_QUEUE_LIMIT',
+                    true,
+                );
+
                 // If any core symbol is found, assume LiteOS is present
                 if (this.taskCBArray || this.taskMaxNum || this.losTask) {
                     this.status = 'initialized';
@@ -334,34 +360,54 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
             }
 
             const doRefresh = async () => {
+                const refreshStart = Date.now();
+                const timings: string[] = [];
+                const recordTiming = (name: string, start: number) => {
+                    const text = `${name}=${Date.now() - start}ms`;
+                    timings.push(text);
+                    console.log(`[RTOSLiteOS] refresh section complete: ${text}`);
+                };
                 try {
                     if (this.taskCBArray && this.taskMaxNum) {
+                        const start = Date.now();
                         const numTasksStr = await this.taskMaxNum?.getValue(frameId);
                         const numTasks = parseInt(numTasksStr ?? '') || 0;
                         await this.getTaskInfo(numTasks, frameId);
+                        recordTiming('tasks', start);
                     } else if (this.losTask) {
                         // Fallback: show only the current running task
+                        const start = Date.now();
                         await this.getCurrentTaskInfo(frameId);
+                        recordTiming('currentTask', start);
                     }
 
                     if (this.allSem) {
+                        const start = Date.now();
                         await this.getSemaphoreInfo(frameId);
+                        recordTiming('semaphores', start);
                     }
 
                     if (this.allMux) {
+                        const start = Date.now();
                         await this.getMutexInfo(frameId);
+                        recordTiming('mutexes', start);
                     }
 
                     if (this.allQueue) {
+                        const start = Date.now();
                         await this.getQueueInfo(frameId);
+                        recordTiming('queues', start);
                     }
 
                     if (this.memboxHead) {
+                        const start = Date.now();
                         await this.getMemboxInfo(frameId);
+                        recordTiming('memboxes', start);
                     }
                 } catch (e) {
                     console.error('RTOSLiteOS.refresh() failed: ', e);
                 }
+                console.log(`[RTOSLiteOS] refresh data complete: ${timings.join(', ')}, total=${Date.now() - refreshStart}ms`);
                 resolve();
             };
 
@@ -516,6 +562,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         const threads: RTOSCommon.RTOSThreadInfo[] = [];
         this.semWaiters = new Map();
         this.muxWaiters = new Map();
+        this.stringCache.clear();
 
         try {
             const taskObj = await this.getExprValChildrenObj('g_losTask.runTask', frameId);
@@ -526,7 +573,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
 
             const task = taskObj as RTOSCommon.RTOSStrToValueMap;
             const taskID = parseInt(task['taskID']?.val ?? '-1');
-            const name = this.stringFromCharPointer(task['taskName']?.val);
+            const name = await this.getStringValue(task['taskName']?.val, 'g_losTask.runTask->taskName', frameId);
             const taskStatus = parseInt(task['taskStatus']?.val ?? '') || 0;
             const state = this.taskState(taskStatus);
             const priority = task['priority']?.val ?? '?';
@@ -599,6 +646,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         const threads: RTOSCommon.RTOSThreadInfo[] = [];
         this.semWaiters = new Map();
         this.muxWaiters = new Map();
+        this.stringCache.clear();
 
         let runTaskID = -1;
         try {
@@ -630,7 +678,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 }
 
                 const taskID = parseInt(task['taskID']?.val ?? '-1');
-                const name = this.stringFromCharPointer(task['taskName']?.val);
+                const name = await this.getStringValue(task['taskName']?.val, `${taskExpr}.taskName`, frameId);
                 const state = this.taskState(taskStatus);
                 const priority = task['priority']?.val ?? '?';
 
@@ -715,8 +763,9 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
 
     private async getSemaphoreInfo(frameId: number): Promise<void> {
         const semaphores: RTOSCommon.RTOSDisplayInfo[] = [];
+        const semCount = await this.getObjectLimit(this.semLimit, RTOSLiteOS.MAX_SEM_COUNT, frameId);
 
-        for (let i = 0; i < RTOSLiteOS.MAX_SEM_COUNT; i++) {
+        for (let i = 0; i < semCount; i++) {
             const semExpr = `g_allSem[${i}]`;
 
             try {
@@ -770,8 +819,9 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
 
     private async getMutexInfo(frameId: number): Promise<void> {
         const mutexes: RTOSCommon.RTOSDisplayInfo[] = [];
+        const muxCount = await this.getObjectLimit(this.muxLimit, RTOSLiteOS.MAX_MUX_COUNT, frameId);
 
-        for (let i = 0; i < RTOSLiteOS.MAX_MUX_COUNT; i++) {
+        for (let i = 0; i < muxCount; i++) {
             const muxExpr = `g_allMux[${i}]`;
 
             try {
@@ -808,8 +858,9 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 try {
                     const ownerAddr = mux['owner']?.val;
                     if (ownerAddr && RTOSLiteOS.parseAddr(ownerAddr) !== 0) {
-                        const ownerNameVal = await this.getExprVal(`${muxExpr}.owner->taskName`, frameId);
-                        ownerName = this.stringFromCharPointer(ownerNameVal);
+                        const ownerNameExpr = `${muxExpr}.owner->taskName`;
+                        const ownerNameVal = await this.getExprVal(ownerNameExpr, frameId);
+                        ownerName = await this.getStringValue(ownerNameVal, ownerNameExpr, frameId);
                     }
                 } catch (e) {
                     ownerName = '?';
@@ -836,8 +887,10 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
 
     private async getQueueInfo(frameId: number): Promise<void> {
         const queues: RTOSCommon.RTOSDisplayInfo[] = [];
+        const queueCount = await this.getObjectLimit(this.queueLimit, RTOSLiteOS.MAX_QUEUE_COUNT, frameId);
+        const pendOffset = await this.getTaskPendListOffset(frameId);
 
-        for (let i = 0; i < RTOSLiteOS.MAX_QUEUE_COUNT; i++) {
+        for (let i = 0; i < queueCount; i++) {
             const queueExpr = `g_allQueue[${i}]`;
 
             try {
@@ -856,7 +909,11 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 }
 
                 const queueID = queue['queueID']?.val ?? '?';
-                const queueName = this.stringFromCharPointer(queue['queueName']?.val);
+                const queueName = await this.getStringValue(
+                    queue['queueName']?.val,
+                    `${queueExpr}.queueName`,
+                    frameId,
+                );
                 const queueLen = queue['queueLen']?.val ?? '?';
                 const queueSize = queue['queueSize']?.val ?? '?';
 
@@ -874,12 +931,6 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 let readWaiters = '-';
                 let writeWaiters = '-';
                 try {
-                    const pendOffset = await this.getExprVal(
-                        '(unsigned long)&((LosTaskCB*)0)->pendList',
-                        frameId,
-                    );
-                    console.log('[RTOSLiteOS] queue', i, 'pendOffset =', pendOffset);
-
                     if (pendOffset) {
                         // Read waiters: resolve task name from linked-list node
                         const head0Addr = await this.getExprVal(`&${queueExpr}.readWriteList[0]`, frameId);
@@ -892,7 +943,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                                 const nameExpr0 =
                                     `((LosTaskCB*)((char*)(${pendListAddr0}) - (unsigned long)(${pendOffset})))->taskName`;
                                 const nameVal0 = await this.getExprVal(nameExpr0, frameId);
-                                const name0 = this.stringFromCharPointer(nameVal0);
+                                const name0 = await this.getStringValue(nameVal0, nameExpr0, frameId);
                                 readWaiters = name0 !== '?' ? name0 : (pendListAddr0 || pstNext0 || '?');
                             } else {
                                 readWaiters = this.formatPtrDisplay(pstNext0, pstNext0 || '?');
@@ -910,7 +961,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                                 const nameExpr1 =
                                     `((LosTaskCB*)((char*)(${pendListAddr1}) - (unsigned long)(${pendOffset})))->taskName`;
                                 const nameVal1 = await this.getExprVal(nameExpr1, frameId);
-                                const name1 = this.stringFromCharPointer(nameVal1);
+                                const name1 = await this.getStringValue(nameVal1, nameExpr1, frameId);
                                 writeWaiters = name1 !== '?' ? name1 : (pendListAddr1 || pstNext1 || '?');
                             } else {
                                 writeWaiters = this.formatPtrDisplay(pstNext1, pstNext1 || '?');
@@ -961,44 +1012,14 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 const blkNum = await this.getExprVal(`((LOS_MEMBOX_INFO*)${poolHex})->uwBlkNum`, frameId);
                 const blkCnt = await this.getExprVal(`((LOS_MEMBOX_INFO*)${poolHex})->uwBlkCnt`, frameId);
 
-                const blkSizeNum = parseInt(blkSize ?? '') || 0;
                 const blkNumNum = parseInt(blkNum ?? '') || 0;
                 const blkCntNum = parseInt(blkCnt ?? '') || 0;
                 const freeNum = blkNumNum > blkCntNum ? blkNumNum - blkCntNum : 0;
                 const usagePct = blkNumNum > 0 ? Math.round((blkCntNum / blkNumNum) * 100) : 0;
 
-                // Try to resolve the variable name via GDB's info symbol
-                let poolName = poolHex;
-                try {
-                    const symResult = await this.session.customRequest('evaluate', {
-                        expression: `info symbol ${poolHex}`,
-                        frameId: frameId,
-                        context: 'repl',
-                    });
-                    if (symResult) {
-                        let symStr = '';
-                        if (symResult.result) {
-                            symStr = String(symResult.result);
-                        } else if (symResult.outOfBandRecord) {
-                            for (const record of symResult.outOfBandRecord) {
-                                if (record.type === 'console' && record.output) {
-                                    symStr += record.output;
-                                }
-                            }
-                        }
-                        // Valid symbol name must be a C identifier (not a GDB MI JSON response)
-                        const nameMatch = symStr.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
-                        if (nameMatch) {
-                            poolName = nameMatch[1];
-                        }
-                    }
-                } catch (e) {
-                    // ignore, use hex address
-                }
-
                 memboxes.push({
                     display: {
-                        address: { text: poolName },
+                        address: { text: poolHex },
                         blkSize: { text: blkSize ?? '?' },
                         blkNum: { text: blkNum ?? '?' },
                         allocated: { text: blkCnt ?? '?' },
@@ -1038,6 +1059,39 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         return { stackStart: topOfStack, stackEnd, stackUsed, stackSize };
     }
 
+    private async getObjectLimit(
+        limitVar: RTOSCommon.RTOSVarHelperMaybe,
+        fallback: number,
+        frameId: number
+    ): Promise<number> {
+        if (!limitVar) {
+            return fallback;
+        }
+
+        try {
+            const value = parseInt((await limitVar.getValue(frameId)) ?? '');
+            if (Number.isFinite(value) && value > 0 && value <= fallback) {
+                return value;
+            }
+        } catch (e) {
+            // Use the legacy fixed limit when the debugger cannot evaluate the config expression.
+        }
+        return fallback;
+    }
+
+    private async getTaskPendListOffset(frameId: number): Promise<string | undefined> {
+        if (this.taskPendListOffset !== undefined) {
+            return this.taskPendListOffset;
+        }
+
+        try {
+            this.taskPendListOffset = await this.getExprVal('(unsigned long)&((LosTaskCB*)0)->pendList', frameId);
+        } catch (e) {
+            this.taskPendListOffset = undefined;
+        }
+        return this.taskPendListOffset;
+    }
+
     private taskState(status: number): TaskState {
         if (status & 0x0010) {
             return 'Running';
@@ -1067,8 +1121,102 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
         if (name === undefined) {
             return '?';
         }
-        const pattern = /^.*"(.*)"$/;
+        const pattern = /"([^"]*)"/;
         return pattern.exec(name)?.at(1) ?? '?';
+    }
+
+    private async getStringValue(
+        value: string | undefined,
+        expression: string | undefined,
+        frameId: number
+    ): Promise<string> {
+        const parsed = this.stringFromCharPointer(value);
+        if (parsed !== '?') {
+            return parsed;
+        }
+
+        const valueAddr = RTOSLiteOS.parseAddr(value);
+        if (this.isValidPtr(valueAddr)) {
+            const memoryString = await this.readCString(valueAddr);
+            if (memoryString !== '?') {
+                return memoryString;
+            }
+        }
+
+        if (!expression) {
+            return parsed;
+        }
+
+        try {
+            const exprValue = await this.getExprVal(expression, frameId);
+            const exprParsed = this.stringFromCharPointer(exprValue);
+            if (exprParsed !== '?') {
+                return exprParsed;
+            }
+
+            const exprAddr = RTOSLiteOS.parseAddr(exprValue);
+            if (this.isValidPtr(exprAddr)) {
+                const memoryString = await this.readCString(exprAddr);
+                if (memoryString !== '?') {
+                    return memoryString;
+                }
+            }
+        } catch (e) {
+            // Try the address of the field below for char[] members.
+        }
+
+        try {
+            const addrValue = await this.getExprVal(`&(${expression})`, frameId);
+            const addr = RTOSLiteOS.parseAddr(addrValue);
+            if (this.isValidPtr(addr)) {
+                const memoryString = await this.readCString(addr);
+                if (memoryString !== '?') {
+                    return memoryString;
+                }
+            }
+        } catch (e) {
+            // Fall back to the original parsed value below.
+        }
+
+        return parsed;
+    }
+
+    private async readCString(address: number, maxLength = 64): Promise<string> {
+        const cached = this.stringCache.get(address);
+        if (cached !== undefined) {
+            return cached;
+        }
+
+        try {
+            const memory = await this.session.customRequest('readMemory', {
+                memoryReference: RTOSCommon.hexFormat(address),
+                count: maxLength,
+            });
+            if (memory?.data) {
+                const bytes = Buffer.from(memory.data, 'base64');
+                const zeroIndex = bytes.indexOf(0);
+                const end = zeroIndex >= 0 ? zeroIndex : bytes.length;
+                const text = bytes.subarray(0, end).toString('utf8').trim();
+                if (text && this.isPrintableString(text)) {
+                    this.stringCache.set(address, text);
+                    return text;
+                }
+            }
+        } catch (e) {
+            // Some debug adapters do not support readMemory for all target regions.
+        }
+
+        return '?';
+    }
+
+    private isPrintableString(value: string): boolean {
+        for (let i = 0; i < value.length; i++) {
+            const code = value.charCodeAt(i);
+            if (code < 0x20 || code > 0x7e) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static parseAddr(val: string | undefined): number {
