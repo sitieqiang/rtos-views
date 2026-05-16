@@ -395,6 +395,7 @@ class MyDebugTracker {
 
 export class RTOSTracker implements DebugEventHandler {
     private sessionMap: Map<string, RTOSSession> = new Map<string, RTOSSession>();
+    private pendingRefreshOnVisible: Set<string> = new Set<string>();
     private provider: RTOSViewProvider;
     private theTracker: MyDebugTracker;
     public enabled: boolean;
@@ -440,9 +441,20 @@ export class RTOSTracker implements DebugEventHandler {
             if (rtosSession.session.id === session.id) {
                 rtosSession.lastFrameId = frameId;
                 if (this.enabled && this.visible) {
+                    this.clearCachedHtml();
+                    rtosSession.htmlContent = defaultHtmlInfo;
+                    this.busyHtml = { html: /*html*/ '<h4>RTOS Views: Busy updating...</h4>\n', css: '' };
+                    this.provider.updateHtml();
                     rtosSession.onStopped(frameId).then(() => {
+                        this.pendingRefreshOnVisible.delete(session.id);
+                        this.busyHtml = undefined;
+                        this.provider.updateHtml();
+                    }, (_e) => {
+                        this.busyHtml = undefined;
                         this.provider.updateHtml();
                     });
+                } else {
+                    this.pendingRefreshOnVisible.add(session.id);
                 }
             }
         }
@@ -452,6 +464,7 @@ export class RTOSTracker implements DebugEventHandler {
         for (const rtosSession of this.sessionMap.values()) {
             if (rtosSession.session.id === session.id) {
                 rtosSession.onContinued();
+                this.pendingRefreshOnVisible.delete(session.id);
             }
         }
     }
@@ -465,6 +478,7 @@ export class RTOSTracker implements DebugEventHandler {
         if (s) {
             s.onExited();
             this.sessionMap.delete(session.id);
+            this.pendingRefreshOnVisible.delete(session.id);
         }
     }
 
@@ -522,11 +536,24 @@ export class RTOSTracker implements DebugEventHandler {
                         }
                     }
                 }
+                try {
+                    if (this.hasPendingRefreshOnVisible()) {
+                        await this.update();
+                    } else {
+                        this.provider.updateHtml();
+                    }
+                } catch {}
             }
-            try {
-                await this.update();
-            } catch {}
         }
+    }
+
+    private hasPendingRefreshOnVisible(): boolean {
+        for (const rtosSession of this.sessionMap.values()) {
+            if (this.pendingRefreshOnVisible.has(rtosSession.session.id) && rtosSession.lastFrameId !== undefined) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Updates RTOS state and the Panel HTML
@@ -535,17 +562,21 @@ export class RTOSTracker implements DebugEventHandler {
         return new Promise<void>((resolve) => {
             if (!this.enabled || !this.visible || !this.sessionMap.size) {
                 resolve();
+                return;
             }
+            this.clearCachedHtml();
             this.busyHtml = { html: /*html*/ '<h4>RTOS Views: Busy updating...</h4>\n', css: '' };
             this.provider.updateHtml();
             this.updateRTOSInfo().then(
                 () => {
                     this.busyHtml = undefined;
+                    this.pendingRefreshOnVisible.clear();
                     this.provider.updateHtml();
                     resolve();
                 },
                 (_e) => {
                     this.busyHtml = undefined;
+                    this.pendingRefreshOnVisible.clear();
                     this.provider.updateHtml();
                     resolve();
                 },
@@ -554,6 +585,13 @@ export class RTOSTracker implements DebugEventHandler {
     }
 
     private lastGoodHtmlContent: RTOSCommon.HtmlInfo | undefined;
+    private clearCachedHtml(): void {
+        this.lastGoodHtmlContent = undefined;
+        for (const rtosSession of this.sessionMap.values()) {
+            rtosSession.htmlContent = defaultHtmlInfo;
+        }
+    }
+
     public getHtml(): RTOSCommon.HtmlInfo {
         const ret: RTOSCommon.HtmlInfo = { html: '', css: '' };
 
