@@ -72,7 +72,10 @@ export class RTOSSession {
     private _pendingRefresh: Promise<void> | undefined; // guard against concurrent onStopped calls
     private _launchRtosType: (new (session: vscode.DebugSession) => RTOSCommon.RTOSBase) | undefined;
 
-    constructor(public session: vscode.DebugSession) {
+    constructor(
+        public session: vscode.DebugSession,
+        private readonly progressReporter?: (session: vscode.DebugSession, rtosName: string, action: string) => void,
+    ) {
         this.lastFrameId = undefined;
         const config = vscode.workspace.getConfiguration('mcu-debug.rtos-views', null);
         const excludeRTOSes: string[] = config.get('excludeRTOSes', []);
@@ -95,12 +98,20 @@ export class RTOSSession {
         // Build allRTOSes for fallback detection
         for (const [name, rtosType] of Object.entries(RTOS_TYPES)) {
             if (!excludeRTOSes.includes(name)) {
-                this.allRTOSes.push(new rtosType(session));
+                this.allRTOSes.push(this.createRTOS(rtosType));
             } else {
                 console.log('[rtos-views] Excluding RTOS:', name);
             }
         }
         console.log('[rtos-views] Active RTOSes for detection:', this.allRTOSes.map((r) => r.name).join(', '));
+    }
+
+    private createRTOS(rtosType: new (session: vscode.DebugSession) => RTOSCommon.RTOSBase): RTOSCommon.RTOSBase {
+        const rtos = new rtosType(this.session);
+        rtos.progressReporter = (rtosName, action) => {
+            this.progressReporter?.(this.session, rtosName, action);
+        };
+        return rtos;
     }
 
     // This is the work horse. Do not call it if the panel is in disabled state.
@@ -181,7 +192,7 @@ export class RTOSSession {
 
             if (this.rtos === undefined && this._launchRtosType) {
                 // Launch.json specified an RTOS: detect just this one (initializes symbol helpers)
-                const launchRtos = new this._launchRtosType(this.session);
+                const launchRtos = this.createRTOS(this._launchRtosType);
                 launchRtos.tryDetect(frameId).then(() => {
                     if (launchRtos.status === 'initialized') {
                         this.rtos = launchRtos;
@@ -443,7 +454,7 @@ export class RTOSTracker implements DebugEventHandler {
                 if (this.enabled && this.visible) {
                     this.clearCachedHtml();
                     rtosSession.htmlContent = defaultHtmlInfo;
-                    this.busyHtml = { html: /*html*/ '<h4>RTOS Views: Busy updating...</h4>\n', css: '' };
+                    this.setBusyHtml('Preparing RTOS refresh');
                     this.provider.updateHtml();
                     rtosSession.onStopped(frameId).then(() => {
                         this.pendingRefreshOnVisible.delete(session.id);
@@ -470,7 +481,7 @@ export class RTOSTracker implements DebugEventHandler {
     }
 
     public onStarted(session: vscode.DebugSession) {
-        this.sessionMap.set(session.id, new RTOSSession(session));
+        this.sessionMap.set(session.id, new RTOSSession(session, this.updateRefreshProgress.bind(this)));
     }
 
     public onTerminated(session: vscode.DebugSession) {
@@ -565,7 +576,7 @@ export class RTOSTracker implements DebugEventHandler {
                 return;
             }
             this.clearCachedHtml();
-            this.busyHtml = { html: /*html*/ '<h4>RTOS Views: Busy updating...</h4>\n', css: '' };
+            this.setBusyHtml('Preparing RTOS refresh');
             this.provider.updateHtml();
             this.updateRTOSInfo().then(
                 () => {
@@ -584,7 +595,56 @@ export class RTOSTracker implements DebugEventHandler {
         });
     }
 
+    private updateRefreshProgress(session: vscode.DebugSession, rtosName: string, action: string): void {
+        if (!this.enabled || !this.visible) {
+            return;
+        }
+        this.setBusyHtml(`${session.name}: ${rtosName} - ${action}`);
+        this.provider.updateHtml();
+    }
+
     private lastGoodHtmlContent: RTOSCommon.HtmlInfo | undefined;
+    private setBusyHtml(action: string): void {
+        const safeAction = this.escapeHtml(action);
+        this.busyHtml = {
+            html: /*html*/ `
+                <div class="rtos-refresh-progress">
+                    <h4>RTOS Views: Refreshing...</h4>
+                    <progress class="rtos-refresh-bar"></progress>
+                    <div class="rtos-refresh-action">${safeAction}</div>
+                </div>
+            `,
+            css: /*css*/ `
+                .rtos-refresh-progress {
+                    display: flex;
+                    flex-direction: column;
+                    gap: 8px;
+                    padding: 8px 0;
+                }
+                .rtos-refresh-progress h4 {
+                    margin: 0;
+                }
+                .rtos-refresh-bar {
+                    width: 100%;
+                    height: 8px;
+                }
+                .rtos-refresh-action {
+                    color: var(--vscode-descriptionForeground);
+                    font-size: 12px;
+                }
+            `,
+        };
+    }
+
+    private escapeHtml(value: string): string {
+        return value
+            .replace(/&/g, '&amp;')
+            .replace(/'/g, '&apos;')
+            .replace(/"/g, '&quot;')
+            .replace(/>/g, '&gt;')
+            .replace(/</g, '&lt;');
+    }
+
     private clearCachedHtml(): void {
         this.lastGoodHtmlContent = undefined;
         for (const rtosSession of this.sessionMap.values()) {

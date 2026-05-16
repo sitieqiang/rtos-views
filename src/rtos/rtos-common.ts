@@ -79,6 +79,7 @@ export abstract class RTOSBase {
     public progStatus: 'started' | 'stopped' | 'running' | 'exited';
     public status: 'failed' | 'initialized' | 'none';
     public className: string;
+    public progressReporter: ((rtosName: string, action: string) => void) | undefined;
     protected exprValues: Map<string, RTOSVarHelper> = new Map<string, RTOSVarHelper>();
     protected failedWhy: any; // For debug
     protected uiElementState: Map<string, string> = new Map<string, string>;
@@ -148,6 +149,10 @@ export abstract class RTOSBase {
     // Return Html Info (html + style element content) that represents the RTOS state.
     // Ideally, it should return a grid/table that is hosted in an upper level structure
     public abstract getHTML(): HtmlInfo;
+
+    protected reportProgress(action: string): void {
+        this.progressReporter?.(this.name, action);
+    }
 
     // UTILITY functions for all RTOSes
     protected async evalForVarRef(

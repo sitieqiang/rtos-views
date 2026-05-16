@@ -369,6 +369,7 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                 };
                 try {
                     if (this.taskCBArray && this.taskMaxNum) {
+                        this.reportProgress('Reading LiteOS tasks');
                         const start = Date.now();
                         const numTasksStr = await this.taskMaxNum?.getValue(frameId);
                         const numTasks = parseInt(numTasksStr ?? '') || 0;
@@ -376,30 +377,35 @@ export class RTOSLiteOS extends RTOSCommon.RTOSBase {
                         recordTiming('tasks', start);
                     } else if (this.losTask) {
                         // Fallback: show only the current running task
+                        this.reportProgress('Reading current LiteOS task');
                         const start = Date.now();
                         await this.getCurrentTaskInfo(frameId);
                         recordTiming('currentTask', start);
                     }
 
                     if (this.allSem) {
+                        this.reportProgress('Reading LiteOS semaphores');
                         const start = Date.now();
                         await this.getSemaphoreInfo(frameId);
                         recordTiming('semaphores', start);
                     }
 
                     if (this.allMux) {
+                        this.reportProgress('Reading LiteOS mutexes');
                         const start = Date.now();
                         await this.getMutexInfo(frameId);
                         recordTiming('mutexes', start);
                     }
 
                     if (this.allQueue) {
+                        this.reportProgress('Reading LiteOS queues');
                         const start = Date.now();
                         await this.getQueueInfo(frameId);
                         recordTiming('queues', start);
                     }
 
                     if (this.memboxHead) {
+                        this.reportProgress('Reading LiteOS memory boxes');
                         const start = Date.now();
                         await this.getMemboxInfo(frameId);
                         recordTiming('memboxes', start);
